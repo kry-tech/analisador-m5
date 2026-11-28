@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, jsonify
 from PIL import Image
 import numpy as np
+import cv2
 import io
 
 app = Flask(__name__)
@@ -24,6 +25,7 @@ def classificar_cor(rgb):
 
 
 
+
 def detectar_velas(imagem):
     altura, largura = imagem.shape[:2]
 
@@ -34,106 +36,47 @@ def detectar_velas(imagem):
 
     grafico = imagem[y1:y2, x1:x2]
 
-    maior = grafico.max(axis=2).astype(int)
-    menor = grafico.min(axis=2).astype(int)
+    hsv = cv2.cvtColor(grafico, cv2.COLOR_RGB2HSV)
 
-    mascara = (maior - menor >= 45) & (maior >= 90)
+    # Detecta pixels coloridos sem fixar verde ou vermelho.
+    mascara = cv2.inRange(
+        hsv,
+        np.array([0, 35, 65]),
+        np.array([179, 255, 255])
+    )
 
-    altura_g, largura_g = mascara.shape
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (3, 3)
+    )
 
-    # Cada sequência horizontal colorida vira um segmento.
-    segmentos = []
-    anteriores = []
+    mascara = cv2.morphologyEx(
+        mascara, cv2.MORPH_CLOSE, kernel
+    )
 
-    pais = []
-    dados = []
-
-    def criar_segmento(xa, xb, y):
-        indice = len(pais)
-        pais.append(indice)
-        dados.append({
-            "x1": xa, "x2": xb,
-            "y1": y, "y2": y + 1,
-            "area": xb - xa
-        })
-        return indice
-
-    def raiz(i):
-        while pais[i] != i:
-            pais[i] = pais[pais[i]]
-            i = pais[i]
-        return i
-
-    def unir(a, b):
-        ra, rb = raiz(a), raiz(b)
-        if ra != rb:
-            pais[rb] = ra
-
-    # Varredura linha por linha e união dos pixels conectados.
-    for y in range(altura_g):
-        linha = mascara[y]
-        bordas = np.diff(
-            np.pad(linha.astype(np.int8), (1, 1))
-        )
-
-        inicios = np.where(bordas == 1)[0]
-        finais = np.where(bordas == -1)[0]
-
-        atuais = []
-
-        for xa, xb in zip(inicios, finais):
-            idx = criar_segmento(int(xa), int(xb), y)
-            atuais.append((int(xa), int(xb), idx))
-
-            for pa, pb, pi in anteriores:
-                if pb < xa - 1:
-                    continue
-                if pa > xb:
-                    break
-                unir(idx, pi)
-
-        anteriores = atuais
-
-    # Reúne os segmentos que pertencem ao mesmo objeto.
-    componentes = {}
-
-    for i, d in enumerate(dados):
-        r = raiz(i)
-
-        if r not in componentes:
-            componentes[r] = {
-                "x1": d["x1"], "x2": d["x2"],
-                "y1": d["y1"], "y2": d["y2"],
-                "area": 0
-            }
-
-        c = componentes[r]
-        c["x1"] = min(c["x1"], d["x1"])
-        c["x2"] = max(c["x2"], d["x2"])
-        c["y1"] = min(c["y1"], d["y1"])
-        c["y2"] = max(c["y2"], d["y2"])
-        c["area"] += d["area"]
+    contornos, _ = cv2.findContours(
+        mascara,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
 
     velas = []
 
-    for c in componentes.values():
-        xa, xb = c["x1"], c["x2"]
-        ya, yb = c["y1"], c["y2"]
-
-        w = xb - xa
-        h = yb - ya
+    for contorno in contornos:
+        xa, ya, w, h = cv2.boundingRect(contorno)
 
         if w < 8 or w > 120 or h < 6 or h > 700:
             continue
 
-        preenchimento = c["area"] / (w * h)
+        area = cv2.contourArea(contorno)
+        preenchimento = area / max(1, w * h)
 
-        # Corpo precisa ter preenchimento consistente.
-        if preenchimento < 0.48:
+        if preenchimento < 0.30:
             continue
 
-        recorte = grafico[ya:yb, xa:xb]
-        pixels = recorte[mascara[ya:yb, xa:xb]]
+        # Mede a cor predominante do objeto.
+        recorte = grafico[ya:ya+h, xa:xa+w]
+        hsv_recorte = hsv[ya:ya+h, xa:xa+w]
+        pixels = recorte[mascara[ya:ya+h, xa:xa+w] > 0]
 
         if len(pixels) == 0:
             continue
@@ -141,36 +84,32 @@ def detectar_velas(imagem):
         cor_media = np.median(pixels, axis=0)
         cor_hex, direcao = classificar_cor(cor_media)
 
-        # Procura pavios próximos ao centro do corpo.
-        centro = (xa + xb) // 2
-        margem = max(2, w // 5)
-        esquerda = max(0, centro - margem)
-        direita = min(largura_g, centro + margem + 1)
+        # Procura o corpo mais largo dentro do contorno.
+        linhas = mascara[ya:ya+h, xa:xa+w]
+        contagem = np.count_nonzero(linhas, axis=1)
 
-        superior = 0
-        inferior = 0
+        limite = max(3, int(w * 0.30))
+        linhas_corpo = np.where(contagem >= limite)[0]
 
-        for yy in range(ya - 1, -1, -1):
-            if mascara[yy, esquerda:direita].any():
-                superior += 1
-            elif superior:
-                break
+        if len(linhas_corpo) == 0:
+            continue
 
-        for yy in range(yb, altura_g):
-            if mascara[yy, esquerda:direita].any():
-                inferior += 1
-            elif inferior:
-                break
+        topo_corpo = int(linhas_corpo[0])
+        base_corpo = int(linhas_corpo[-1]) + 1
+
+        centro = xa + w // 2
+        pavio_superior = topo_corpo
+        pavio_inferior = h - base_corpo
 
         velas.append({
             "x": int(x1 + xa),
             "y": int(y1 + ya),
             "largura": int(w),
-            "altura": int(h),
+            "altura": int(base_corpo - topo_corpo),
             "cor": cor_hex,
             "direcao": direcao,
-            "pavio_superior": superior,
-            "pavio_inferior": inferior
+            "pavio_superior": int(pavio_superior),
+            "pavio_inferior": int(pavio_inferior)
         })
 
     velas.sort(key=lambda v: v["x"])
