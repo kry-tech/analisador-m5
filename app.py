@@ -22,10 +22,11 @@ def classificar_cor(rgb):
     return hexadecimal, direcao
 
 
+
 def detectar_velas(imagem):
     altura, largura = imagem.shape[:2]
 
-    # Região aproximada do gráfico, ignorando a interface
+    # Área aproximada do gráfico
     x1 = int(largura * 0.09)
     x2 = int(largura * 0.88)
     y1 = int(altura * 0.235)
@@ -33,89 +34,124 @@ def detectar_velas(imagem):
 
     grafico = imagem[y1:y2, x1:x2]
 
-    # Procura pixels coloridos, sem exigir uma cor específica
     maior = grafico.max(axis=2).astype(int)
     menor = grafico.min(axis=2).astype(int)
 
-    mascara = (maior - menor >= 55) & (maior >= 90)
+    # Detecta pixels coloridos sem depender de uma cor fixa
+    mascara = (maior - menor >= 45) & (maior >= 90)
 
-    # Agrupa colunas coloridas próximas
-    quantidade_colunas = mascara.sum(axis=0)
-    colunas_ativas = quantidade_colunas >= 2
+    altura_g, largura_g = mascara.shape
 
+    # Varredura vertical em pequenas tiras
+    largura_tira = 3
+    componentes = []
+
+    for x in range(0, largura_g, largura_tira):
+        tira = mascara[:, x:x + largura_tira]
+
+        ativos = tira.sum(axis=1) >= 1
+
+        inicio_y = None
+
+        for y in range(altura_g):
+            if ativos[y] and inicio_y is None:
+                inicio_y = y
+
+            fim_segmento = (
+                inicio_y is not None
+                and (not ativos[y] or y == altura_g - 1)
+            )
+
+            if fim_segmento:
+                fim_y = y if not ativos[y] else y + 1
+
+                if fim_y - inicio_y >= 5:
+                    componentes.append({
+                        "x1": x,
+                        "x2": min(x + largura_tira, largura_g),
+                        "y1": inicio_y,
+                        "y2": fim_y
+                    })
+
+                inicio_y = None
+
+    # Junta segmentos encontrados em tiras vizinhas
     grupos = []
-    inicio = None
 
-    for x, ativo in enumerate(colunas_ativas):
-        if ativo and inicio is None:
-            inicio = x
-        elif not ativo and inicio is not None:
-            grupos.append((inicio, x))
-            inicio = None
+    componentes.sort(key=lambda c: (c["x1"], c["y1"]))
 
-    if inicio is not None:
-        grupos.append((inicio, len(colunas_ativas)))
+    for item in componentes:
+        melhor = None
+        maior_sobreposicao = 0
+
+        for grupo in grupos:
+            if grupo["x2"] != item["x1"]:
+                continue
+
+            sobreposicao = min(grupo["y2"], item["y2"]) - max(
+                grupo["y1"], item["y1"]
+            )
+
+            if sobreposicao >= -2 and sobreposicao > maior_sobreposicao:
+                melhor = grupo
+                maior_sobreposicao = sobreposicao
+
+        if melhor is not None:
+            melhor["x2"] = item["x2"]
+            melhor["y1"] = min(melhor["y1"], item["y1"])
+            melhor["y2"] = max(melhor["y2"], item["y2"])
+        else:
+            grupos.append(item.copy())
 
     velas = []
 
-    for inicio_x, fim_x in grupos:
-        largura_corpo = fim_x - inicio_x
+    for grupo in grupos:
+        gx1, gx2 = grupo["x1"], grupo["x2"]
+        gy1, gy2 = grupo["y1"], grupo["y2"]
 
-        if largura_corpo < 4 or largura_corpo > 50:
+        largura_corpo = gx2 - gx1
+
+        if largura_corpo < 8 or largura_corpo > 100:
             continue
 
-        parte = mascara[:, inicio_x:fim_x]
-        contagem_linhas = parte.sum(axis=1)
+        # Procura as linhas que formam o corpo mais largo
+        parte = mascara[:, gx1:gx2]
+        contagem = parte.sum(axis=1)
 
-        limite = max(3, int(largura_corpo * 0.45))
-        linhas_ativas = contagem_linhas >= limite
+        limite = max(3, int(largura_corpo * 0.30))
+        linhas_corpo = contagem >= limite
 
-        segmentos = []
-        inicio_y = None
+        segmentos_corpo = []
+        inicio_corpo = None
 
-        for y, ativo in enumerate(linhas_ativas):
-            if ativo and inicio_y is None:
-                inicio_y = y
-            elif not ativo and inicio_y is not None:
-                segmentos.append((inicio_y, y))
-                inicio_y = None
+        for y in range(gy1, gy2):
+            if linhas_corpo[y] and inicio_corpo is None:
+                inicio_corpo = y
 
-        if inicio_y is not None:
-            segmentos.append((inicio_y, len(linhas_ativas)))
+            if inicio_corpo is not None and (
+                not linhas_corpo[y] or y == gy2 - 1
+            ):
+                fim_corpo = y if not linhas_corpo[y] else y + 1
 
-        candidatos = []
+                if fim_corpo - inicio_corpo >= 6:
+                    segmentos_corpo.append(
+                        (inicio_corpo, fim_corpo)
+                    )
 
-        for topo, base in segmentos:
-            altura_corpo = base - topo
+                inicio_corpo = None
 
-            if altura_corpo < 3:
-                continue
-
-            preenchimento = (
-                contagem_linhas[topo:base].mean() / largura_corpo
-            )
-
-            if preenchimento < 0.45:
-                continue
-
-            candidatos.append(
-                (preenchimento * largura_corpo * altura_corpo, topo, base)
-            )
-
-        if not candidatos:
+        if not segmentos_corpo:
             continue
 
-        # Seleciona a região mais parecida com um corpo de vela
-        _, topo, base = max(candidatos)
+        topo, base = max(
+            segmentos_corpo,
+            key=lambda s: s[1] - s[0]
+        )
 
-        recorte_cor = grafico[
-            topo:base,
-            inicio_x:fim_x
-        ]
-
-        recorte_mascara = parte[topo:base]
-
-        pixels = recorte_cor[recorte_mascara]
+        # Cor predominante do corpo
+        recorte = grafico[topo:base, gx1:gx2]
+        mascara_corpo = mascara[topo:base, gx1:gx2]
+        pixels = recorte[mascara_corpo]
 
         if len(pixels) == 0:
             continue
@@ -124,12 +160,14 @@ def detectar_velas(imagem):
         cor_hex, direcao = classificar_cor(cor_media)
 
         velas.append({
-            "x": int(x1 + inicio_x),
+            "x": int(x1 + gx1),
             "y": int(y1 + topo),
             "largura": int(largura_corpo),
             "altura": int(base - topo),
             "cor": cor_hex,
-            "direcao": direcao
+            "direcao": direcao,
+            "pavio_superior": int(topo - gy1),
+            "pavio_inferior": int(gy2 - base)
         })
 
     velas.sort(key=lambda vela: vela["x"])
