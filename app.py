@@ -56,8 +56,15 @@ def detectar_velas(imagem):
     altura_g, largura_g = mascara.shape
 
     # Localiza grupos de colunas que formam corpos de velas.
-    projecao = np.count_nonzero(mascara, axis=0)
-    colunas_ativas = projecao >= 12
+    # Maior sequência vertical contínua por coluna: a grade e textos
+    # finos não unem mais candles vizinhos.
+    ativo = mascara > 0
+    corrida = np.zeros(largura_g, dtype=np.int32)
+    projecao = np.zeros(largura_g, dtype=np.int32)
+    for linha in ativo:
+        corrida = np.where(linha, corrida + 1, 0)
+        projecao = np.maximum(projecao, corrida)
+    colunas_ativas = projecao >= 30
 
     bordas = np.diff(
         np.pad(colunas_ativas.astype(np.int8), (1, 1))
