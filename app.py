@@ -26,57 +26,119 @@ def classificar_cor(rgb):
 
 
 
+
 def detectar_velas(imagem):
     altura, largura = imagem.shape[:2]
 
+    # Região do gráfico, evitando a faixa superior da interface.
     x1 = int(largura * 0.09)
     x2 = int(largura * 0.88)
-    y1 = int(altura * 0.235)
+    y1 = int(altura * 0.29)
     y2 = int(altura * 0.815)
 
     grafico = imagem[y1:y2, x1:x2]
 
     hsv = cv2.cvtColor(grafico, cv2.COLOR_RGB2HSV)
 
-    # Detecta pixels coloridos sem fixar verde ou vermelho.
     mascara = cv2.inRange(
         hsv,
-        np.array([0, 35, 65]),
+        np.array([0, 35, 50]),
         np.array([179, 255, 255])
     )
 
     kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (3, 3)
+        cv2.MORPH_RECT, (2, 2)
     )
-
     mascara = cv2.morphologyEx(
-        mascara, cv2.MORPH_CLOSE, kernel
+        mascara, cv2.MORPH_OPEN, kernel
     )
 
-    contornos, _ = cv2.findContours(
-        mascara,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
+    altura_g, largura_g = mascara.shape
+
+    # Localiza grupos de colunas que formam corpos de velas.
+    projecao = np.count_nonzero(mascara, axis=0)
+    colunas_ativas = projecao >= 12
+
+    bordas = np.diff(
+        np.pad(colunas_ativas.astype(np.int8), (1, 1))
     )
+    inicios = np.where(bordas == 1)[0]
+    finais = np.where(bordas == -1)[0]
 
     velas = []
 
-    for contorno in contornos:
-        xa, ya, w, h = cv2.boundingRect(contorno)
+    for xa, xb in zip(inicios, finais):
+        w = int(xb - xa)
 
-        if w < 8 or w > 120 or h < 6 or h > 700:
+        # Evita pequenos elementos da interface e objetos largos.
+        if w < 40 or w > 90:
             continue
 
-        area = cv2.contourArea(contorno)
-        preenchimento = area / max(1, w * h)
+        regiao = mascara[:, xa:xb]
+        contagem_linhas = np.count_nonzero(regiao, axis=1)
 
-        if preenchimento < 0.30:
+        # O corpo precisa ocupar boa parte da largura.
+        limite = max(15, int(w * 0.45))
+        linhas_corpo = contagem_linhas >= limite
+
+        indices = np.where(linhas_corpo)[0]
+
+        if len(indices) == 0:
             continue
 
-        # Mede a cor predominante do objeto.
-        recorte = grafico[ya:ya+h, xa:xa+w]
-        hsv_recorte = hsv[ya:ya+h, xa:xa+w]
-        pixels = recorte[mascara[ya:ya+h, xa:xa+w] > 0]
+        # Separa possíveis segmentos verticais.
+        divisores = np.where(np.diff(indices) > 1)[0] + 1
+        segmentos = np.split(indices, divisores)
+
+        candidatos = [
+            (int(s[0]), int(s[-1]) + 1)
+            for s in segmentos
+            if len(s) >= 35
+        ]
+
+        if not candidatos:
+            continue
+
+        topo, base = max(
+            candidatos,
+            key=lambda s: s[1] - s[0]
+        )
+
+        altura_corpo = base - topo
+
+        centro = (xa + xb) // 2
+        esquerda = max(0, centro - 2)
+        direita = min(largura_g, centro + 3)
+
+        # Mede o pavio superior alinhado ao centro.
+        superior = 0
+        falhas = 0
+
+        for yy in range(topo - 1, -1, -1):
+            if mascara[yy, esquerda:direita].any():
+                superior += 1
+                falhas = 0
+            else:
+                falhas += 1
+                if falhas >= 3:
+                    break
+
+        # Mede o pavio inferior alinhado ao centro.
+        inferior = 0
+        falhas = 0
+
+        for yy in range(base, altura_g):
+            if mascara[yy, esquerda:direita].any():
+                inferior += 1
+                falhas = 0
+            else:
+                falhas += 1
+                if falhas >= 3:
+                    break
+
+        recorte = grafico[topo:base, xa:xb]
+        mascara_corpo = mascara[topo:base, xa:xb]
+        pixels = recorte[mascara_corpo > 0]
 
         if len(pixels) == 0:
             continue
@@ -84,32 +146,15 @@ def detectar_velas(imagem):
         cor_media = np.median(pixels, axis=0)
         cor_hex, direcao = classificar_cor(cor_media)
 
-        # Procura o corpo mais largo dentro do contorno.
-        linhas = mascara[ya:ya+h, xa:xa+w]
-        contagem = np.count_nonzero(linhas, axis=1)
-
-        limite = max(3, int(w * 0.30))
-        linhas_corpo = np.where(contagem >= limite)[0]
-
-        if len(linhas_corpo) == 0:
-            continue
-
-        topo_corpo = int(linhas_corpo[0])
-        base_corpo = int(linhas_corpo[-1]) + 1
-
-        centro = xa + w // 2
-        pavio_superior = topo_corpo
-        pavio_inferior = h - base_corpo
-
         velas.append({
             "x": int(x1 + xa),
-            "y": int(y1 + ya),
-            "largura": int(w),
-            "altura": int(base_corpo - topo_corpo),
+            "y": int(y1 + topo),
+            "largura": w,
+            "altura": altura_corpo,
             "cor": cor_hex,
             "direcao": direcao,
-            "pavio_superior": int(pavio_superior),
-            "pavio_inferior": int(pavio_inferior)
+            "pavio_superior": superior,
+            "pavio_inferior": inferior
         })
 
     velas.sort(key=lambda v: v["x"])
