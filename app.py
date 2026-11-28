@@ -211,5 +211,93 @@ def analisar():
         }), 400
 
 
+# --- DEPURACAO VISUAL (rotas auxiliares) ---
+PAGINA_DEPURAR = """<!doctype html>
+<html lang="pt-br"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Depurar</title></head>
+<body style="background:#111;color:#eee;font-family:sans-serif;padding:12px">
+<input type="file" id="f" accept="image/png,image/jpeg">
+<button onclick="enviar()">DEPURAR</button>
+<p id="s">Escolha uma imagem.</p>
+<img id="r" style="max-width:100%">
+<script>
+async function enviar() {
+  const a = document.getElementById("f").files[0];
+  const s = document.getElementById("s");
+  if (!a) { s.textContent = "Escolha uma imagem."; return; }
+  const d = new FormData();
+  d.append("imagem", a);
+  s.textContent = "Processando...";
+  const resp = await fetch("/api/depurar", {method: "POST", body: d});
+  if (!resp.ok) { s.textContent = "Erro: " + await resp.text(); return; }
+  document.getElementById("r").src = URL.createObjectURL(await resp.blob());
+  s.textContent = "Velas detectadas: " + resp.headers.get("X-Total-Velas");
+}
+</script></body></html>"""
+
+
+@app.route("/depurar")
+def pagina_depurar():
+    return PAGINA_DEPURAR
+
+
+@app.route("/api/depurar", methods=["POST"])
+def depurar():
+    from flask import send_file
+
+    arquivo = request.files.get("imagem")
+
+    if not arquivo:
+        return jsonify({"erro": "Envie uma imagem."}), 400
+
+    try:
+        imagem = Image.open(io.BytesIO(arquivo.read())).convert("RGB")
+        arr = np.array(imagem)
+        velas = detectar_velas(arr)
+
+        saida = arr.copy()
+        h, w = saida.shape[:2]
+
+        # Região do gráfico usada hoje (percentuais fixos), em azul.
+        cv2.rectangle(
+            saida,
+            (int(w * 0.09), int(h * 0.29)),
+            (int(w * 0.88), int(h * 0.815)),
+            (0, 120, 255), 2
+        )
+
+        cores = {
+            "ALTA": (0, 255, 0),
+            "BAIXA": (255, 0, 0),
+            "NAO_DEFINIDA": (255, 255, 0)
+        }
+
+        for v in velas:
+            cor = cores.get(v["direcao"], (255, 255, 0))
+            x, y = v["x"], v["y"]
+            lw, lh = v["largura"], v["altura"]
+            cx = x + lw // 2
+
+            cv2.rectangle(saida, (x, y), (x + lw, y + lh), cor, 2)
+            cv2.line(saida, (cx, y - v["pavio_superior"]), (cx, y), (255, 255, 255), 2)
+            cv2.line(saida, (cx, y + lh), (cx, y + lh + v["pavio_inferior"]), (255, 0, 255), 2)
+
+        buf = io.BytesIO()
+        Image.fromarray(saida).save(buf, format="PNG")
+        buf.seek(0)
+
+        resposta = send_file(buf, mimetype="image/png")
+        resposta.headers["X-Total-Velas"] = str(len(velas))
+        return resposta
+
+    except Exception as erro:
+        return jsonify({
+            "erro": "Não foi possível depurar a imagem.",
+            "detalhe": str(erro)
+        }), 400
+
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
